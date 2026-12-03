@@ -200,6 +200,10 @@ class Handler(server.ProjectAPIHandler):
                     help="Name used COMPILER.",
                 ),
                 server.ProjectOption(
+                    "perf_uarch", optional=["generate_project", "open_transport"],
+                    type="str", default="", help="Opt-in pipeline estimator variant, e.g. CV32E40P.",
+                ),
+                server.ProjectOption(
                     "etiss_args",
                     optional=["open_transport"],
                     default="",
@@ -314,6 +318,17 @@ class Handler(server.ProjectAPIHandler):
             os.makedirs(extract_path)
             tf.extractall(path=extract_path)
 
+        # Opt-in: rdcycle must use the performance estimator, not functional ETISS time.
+        if options.get("perf_uarch"):
+            uarch = options["perf_uarch"]
+            if not isinstance(uarch, str) or not uarch.replace("_", "").isalnum():
+                raise ValueError("Invalid perf_uarch")
+            expected_cpu = {"CV32E40P": "RV32IMACFD", "CV32E40PXCFU0": "RV32IMACFDXCFU0"}.get(uarch)
+            xlen = int(options.get("arch", ARCH)[2:4])
+            actual_cpu = options.get("cpu_arch") or f"RV{xlen}IMACFD"
+            if expected_cpu and actual_cpu != expected_cpu:
+                raise ValueError(f"{uarch} monitor requires {expected_cpu}, got {actual_cpu}")
+
         # Populate CRT.
         crt_path = project_dir / "crt"
         os.mkdir(crt_path)
@@ -376,6 +391,11 @@ class Handler(server.ProjectAPIHandler):
             instr_trace=instr_trace,
             mem_trace=mem_trace,
         )
+        if options.get("perf_uarch"):
+            with open(project_dir / INI_FILENAME, "a") as ini_f:
+                ini_f.write("\n[Plugin PerformanceEstimatorPlugin]\n")
+                ini_f.write(f"plugin.perfEst.uArch={options['perf_uarch']}\n")
+
 
     def build(self, options):
         debug_print("build")
@@ -423,6 +443,20 @@ class Handler(server.ProjectAPIHandler):
         assert etiss_script is not None
         if DBG:
             shutil.copyfile(os.path.join(PROJECT_DIR, self.BUILD_TARGET), self.elfdest)
+        if options.get("perf_uarch"):
+            prefix = pathlib.Path(etiss_script).resolve().parent.parent
+            libraries = list((prefix / "lib").rglob("libSoftwareEval.so"))
+            if len(libraries) != 1:
+                raise RuntimeError("etiss_perf requires an installed SoftwareEval plugin with the native estimated-cycle CSR interface")
+            symbols = subprocess.check_output(["nm", "-D", "-C", str(libraries[0])], text=True)
+            if "PerformanceEstimatorPlugin::getEstimatedCycleCount()" not in symbols:
+                raise RuntimeError("etiss_perf plugin lacks the native estimated-cycle CSR interface; rebuild etiss-perf-sim")
+            counters = prefix / "include/jit/etiss/jit/libCSRCounters.so"
+            if not counters.is_file():
+                raise RuntimeError("etiss_perf CSRCounters library is missing")
+            symbols = subprocess.check_output(["nm", "-D", str(counters)], text=True)
+            if "etiss_estimated_cycle_counter_abi_v1" not in symbols:
+                raise RuntimeError("etiss_perf CSRCounters lacks typed plugin metadata support; rebuild ETISS and SoftwareEval together")
         args.append(etiss_script)
         args.append(self.BUILD_TARGET)
         args.extend(options.get("etiss_args", []))
